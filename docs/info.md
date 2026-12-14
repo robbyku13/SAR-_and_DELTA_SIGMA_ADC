@@ -47,10 +47,40 @@ In single-shot mode the result stays on the pins until the next `START`.
 
 ### Delta-sigma ADC (MODE = 1)
 
-*Under development.* In the current version this mode outputs 0 on all result and status pins.
-The planned design is a first-order delta-sigma modulator: the chip samples an external comparator
-(`DS_COMP`, `ui[1]`) and drives a 1-bit feedback signal (`DS_FB`, `uio[4]`) into an external RC
-integrator; a decimator counts the ones over N = 2^(3+CFG) samples.
+First-order delta-sigma modulator with an external RC integrator and comparator:
+
+```
+Vin   ---[ R ]---+
+                 +--- node ---[ C ]--- GND
+DS_FB ---[ R ]---+      |
+                        +--> comparator (+), (-) = VDD/2 --> DS_COMP
+```
+
+Every clock cycle the chip samples `DS_COMP` (`ui[1]`) and drives `DS_FB` (`uio[4]`) = NOT `DS_COMP`,
+which pushes the node back towards VDD/2. In balance, the fraction of cycles with `DS_COMP` = 1 equals
+Vin / VDD. The modulator runs continuously while `MODE` = 1.
+
+The decimator (sinc1) counts the cycles with `DS_COMP` = 1 over N = 2^(3+CFG) samples and scales
+the count to 10 bits: result = count × 1024 / N (clamped to 1023). `BUSY` is high for exactly N cycles.
+Unlike the SAR, the result is kept in its own register, so it stays on the pins until the next
+conversion finishes, also in `CONT` mode.
+
+| CFG | N (samples) | conversion time at 1 MHz | result step |
+|-----|------------:|-------------------------:|------------:|
+| 0   | 8    | 8 µs    | 128 LSB |
+| 1   | 16   | 16 µs   | 64 LSB  |
+| 2   | 32   | 32 µs   | 32 LSB  |
+| 3   | 64   | 64 µs   | 16 LSB  |
+| 4   | 128  | 128 µs  | 8 LSB   |
+| 5   | 256  | 256 µs  | 4 LSB   |
+| 6   | 512  | 512 µs  | 2 LSB   |
+| 7   | 1024 | 1.024 ms | 1 LSB  |
+
+The loop contains 3 clock cycles of delay (2-flip-flop input synchronizer + feedback register).
+Choose the RC time constant much larger than that: **RC ≥ 1000 clock periods** (e.g. 10 kΩ and 100 nF
+at 1 MHz). In simulation with RC = 1000 cycles the error stayed within about 3 samples of the window
+(≤ 2.8 LSB for N = 1024); with RC = 50 cycles it grew to about 42 LSB. After selecting `MODE` = 1, wait a
+few RC time constants before the first conversion so the integrator can settle.
 
 ## How to test
 
@@ -62,7 +92,7 @@ integrator; a decimator counts the ones over N = 2^(3+CFG) samples.
 | `ui[1]` | DS_COMP: comparator output of the delta-sigma front-end |
 | `ui[2]` | START: a rising edge starts one conversion (ignored while BUSY) |
 | `ui[3]` | CONT: 1 = start a new conversion whenever idle |
-| `ui[6:4]` | CFG: SAR settling time per bit = 2^CFG cycles |
+| `ui[6:4]` | CFG: SAR settling time per bit = 2^CFG cycles; delta-sigma N = 2^(3+CFG) samples |
 | `ui[7]` | MODE: 0 = SAR, 1 = delta-sigma |
 | `uo[7:0]` | result bits 9..2 (SAR: also drives the DAC) |
 | `uio[1:0]` | result bits 1..0 (SAR: also drives the DAC) |
@@ -78,6 +108,17 @@ The RP2 microcontroller on the demo board can emulate the DAC and the comparator
 step the project clock one cycle at a time, read the 10-bit code from `uo_out` and `uio_out[1:0]`,
 compare it with a chosen "virtual" input value and write the comparator answer to `ui_in[0]`.
 After a conversion the result must equal the virtual input (rounded down).
+For the delta-sigma mode the MCU can emulate the RC integrator in the same way: each cycle read
+`DS_FB` (`uio_out[4]`), update a virtual node voltage and write the comparator answer to `ui_in[1]`.
+
+### With the delta-sigma front-end (real voltages)
+
+1. Build the RC integrator and comparator (see How it works) and connect `DS_FB` (`uio[4]`, BIDIR Pmod)
+   and `DS_COMP` (`ui[1]`). Make sure the demo board does not drive `ui[1]`.
+2. Set `MODE` = 1 and wait a few RC time constants.
+3. Choose `CFG` (7 → N = 1024 for the best resolution), give a rising edge on `START`,
+   wait until `BUSY` = 0 and read the result: result ≈ Vin / VDD × 1024.
+4. In `CONT` mode the result register is updated every N cycles and can be read at any time.
 
 ### With the SAR front-end (real voltages)
 
@@ -99,5 +140,6 @@ only visible for about one clock cycle before the next conversion starts. Use si
 - SAR: 10-bit R-2R resistor ladder (e.g. 10 kΩ / 20 kΩ, 0.1 % recommended for better than ~7-bit
   accuracy), one comparator that works at 3.3 V (e.g. LM393 with a pull-up resistor), a
   potentiometer as input voltage source.
-- Delta-sigma (planned): one comparator, resistors and a capacitor for the RC integrator.
+- Delta-sigma: two equal resistors and one capacitor for the RC integrator (RC ≥ 1000 clock periods,
+  e.g. 10 kΩ + 100 nF at 1 MHz), one comparator at 3.3 V, and a VDD/2 reference (resistor divider).
 - The accuracy of the conversion is set by the external components, not by the chip.

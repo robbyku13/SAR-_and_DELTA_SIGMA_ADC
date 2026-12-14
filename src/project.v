@@ -22,8 +22,8 @@
  * The block that is not selected by MODE is held in reset, so changing
  * MODE during a conversion aborts it.
  *
- * STAGE 1: only the SAR is implemented. The delta-sigma outputs are tied
- * to 0 until stage 2.
+ * SAR ADC:         see sar_adc.v
+ * Delta-sigma ADC: see ds_adc.v (first-order modulator + sinc1 decimator)
  */
 
 `default_nettype none
@@ -94,12 +94,27 @@ module tt_um_robbyku13_dual_adc (
   );
 
   // ---------------------------------------------------------------
-  // Delta-sigma ADC (active when MODE = 1) -- STAGE 2, not yet implemented
+  // Delta-sigma ADC (active when MODE = 1)
   // ---------------------------------------------------------------
-  wire [N-1:0] ds_result = {N{1'b0}};
-  wire         ds_busy = 1'b0;
-  wire         ds_valid = 1'b0;
-  wire         ds_fb = 1'b0;
+  wire [N-1:0] ds_result;
+  wire         ds_busy;
+  wire         ds_valid;
+  wire         ds_fb;
+
+  ds_adc #(
+      .N_BITS(N)
+  ) u_ds (
+      .clk        (clk),
+      .rst        (~rst_n | ~mode),
+      .start_pulse(start_pulse),
+      .cont       (cont),
+      .cfg        (cfg),
+      .comp_s     (ds_comp),
+      .fb         (ds_fb),
+      .result     (ds_result),
+      .busy       (ds_busy),
+      .valid      (ds_valid)
+  );
 
   // ---------------------------------------------------------------
   // Output multiplexer
@@ -112,6 +127,6 @@ module tt_um_robbyku13_dual_adc (
   assign uio_oe  = 8'b0001_1111;
 
   // List all unused inputs to prevent warnings
-  wire _unused = &{ena, uio_in, ds_comp, 1'b0};
+  wire _unused = &{ena, uio_in, 1'b0};
 
 endmodule

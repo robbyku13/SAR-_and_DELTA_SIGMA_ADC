@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: © 2026 Robby Kurniawan Harahap
 # SPDX-License-Identifier: Apache-2.0
 #
-# Testbench for tt_um_robbyku13_dual_adc (stage 1: SAR ADC).
+# Testbench for tt_um_robbyku13_dual_adc (SAR ADC + delta-sigma ADC).
 #
 # The analog parts that live OUTSIDE the chip are modelled in Python:
 #   SAR: ideal 10-bit DAC + comparator  ->  comp = 1 when vin > dac_code
 #        (vin is expressed in LSB units: 0.0 .. 1024.0)
+#   Delta-sigma: RC integrator (two equal resistors from Vin and DS_FB to a
+#        node, capacitor to GND) + comparator against Vref = VDD/2.
+#        Voltages are normalised to VDD (0.0 .. 1.0); the RC time constant
+#        is given in clock cycles.
 #
 # Only the top-level pins are used, so the same tests run on the RTL and on
 # the gate-level netlist (GL test), and can be adapted to the TT demo board.
@@ -36,6 +40,10 @@ class Harness:
         self.cont = 0
         self.cfg = 0
         self.mode = 0  # 0 = SAR, 1 = delta-sigma
+        # delta-sigma analog front-end
+        self.ds_vin = 0.5  # input voltage / VDD
+        self.ds_tau = 1000.0  # R*C in clock cycles (1 ms at 1 MHz, e.g. 10 kOhm + 100 nF)
+        self.ds_node = 0.5  # integrator node voltage / VDD
 
     # ---- helpers to read outputs -------------------------------------
     def _uio(self):
@@ -69,9 +77,16 @@ class Harness:
             return 0
         return 1 if self.vin > code else 0
 
+    def _ds_step(self):
+        """Advance the RC integrator by one clock cycle; return the comparator output."""
+        fb = self.ds_fb() or 0  # DS_FB pin drives 0 or VDD
+        i_total = (self.ds_vin - self.ds_node) + (fb - self.ds_node)
+        self.ds_node += i_total / self.ds_tau
+        return 1 if self.ds_node > 0.5 else 0
+
     def drive_inputs(self):
         sar_comp = self._sar_comp() if self.mode == 0 else 0
-        ds_comp = 0  # stage 2
+        ds_comp = self._ds_step()  # the external integrator is always there
         self.dut.ui_in.value = (
             (sar_comp << 0)
             | (ds_comp << 1)
@@ -286,21 +301,169 @@ async def test_mode_switch_aborts(dut):
     assert result == 700
 
 
-@cocotb.test()
-async def test_ds_stub(dut):
-    """Stage 1: delta-sigma mode is not implemented yet -> outputs stay 0.
-    This test will be replaced in stage 2."""
-    h = await setup(dut)
-    await FallingEdge(dut.clk)
+# ----------------------------------------------------------------------
+# Delta-sigma tests
+# ----------------------------------------------------------------------
+
+
+def ds_n(cfg):
+    return 8 << cfg
+
+
+def ds_tolerance(cfg):
+    """Allowed error in LSB.
+
+    The loop has 3 cycles of delay (2-FF synchronizer + feedback register), so the
+    feedback bits come in short bursts. A window of N samples can therefore be off by
+    up to ~3 samples. Measured with RC = 1000 cycles: worst case 2.8 counts.
+    Tolerance = 3 counts of the window + 1 LSB.
+    """
+    return 3 * (1024 // ds_n(cfg)) + 1
+
+
+async def enter_ds_mode(h, vin, settle_cycles=4000):
+    """Select delta-sigma mode and let the integrator settle before converting."""
+    h.ds_vin = vin
+    await FallingEdge(h.dut.clk)
     h.mode = 1
-    await ClockCycles(dut.clk, SYNC_LAT + 2)
+    await ClockCycles(h.dut.clk, settle_cycles)
+
+
+async def ds_convert(h, cfg, timeout=5000):
+    """Pulse START in delta-sigma mode, wait for DATA_VALID. Returns (result, busy_cycles)."""
+    h.cfg = cfg
+    await FallingEdge(h.dut.clk)
     h.start = 1
-    await ClockCycles(dut.clk, 3)
+    await ClockCycles(h.dut.clk, 3)
     h.start = 0
+
+    busy_cycles = 0
+    for _ in range(timeout):
+        await RisingEdge(h.dut.clk)
+        await ReadOnly()
+        if h.busy() == 1:
+            busy_cycles += 1
+        if h.valid() == 1:
+            return h.result(), busy_cycles
+    raise AssertionError(f"timeout: no DATA_VALID in delta-sigma mode, cfg={cfg}")
+
+
+@cocotb.test()
+async def test_ds_dc_levels(dut):
+    """Delta-sigma converts DC input levels to result = vin * 1024 (N = 1024)."""
+    h = await setup(dut)
+    cfg = 7
+    await enter_ds_mode(h, 0.5)
+    for vin in [0.05, 0.1, 0.25, 0.333, 0.5, 0.6, 0.75, 0.9, 0.95]:
+        h.ds_vin = vin
+        await ClockCycles(dut.clk, 300)  # integrator follows the new level
+        result, busy_cycles = await ds_convert(h, cfg)
+        exp = vin * 1024
+        dut._log.info(f"vin={vin:5.3f}  result={result:4d}  ideal={exp:7.1f}  err={result - exp:+6.1f}")
+        assert busy_cycles == ds_n(cfg), f"busy {busy_cycles}, expected {ds_n(cfg)}"
+        assert abs(result - exp) <= ds_tolerance(cfg), f"vin={vin}: result {result}, ideal {exp:.1f}"
+
+
+@cocotb.test()
+async def test_ds_extremes(dut):
+    """Input at 0 and at VDD: result saturates at 0 and 1023 (no wrap-around)."""
+    h = await setup(dut)
+    await enter_ds_mode(h, 0.0)
+    result, _ = await ds_convert(h, 7)
+    dut._log.info(f"vin=0.0 -> {result}")
+    assert result <= ds_tolerance(7)
+
+    h.ds_vin = 1.0
+    await ClockCycles(dut.clk, 4000)
+    result, _ = await ds_convert(h, 7)
+    dut._log.info(f"vin=1.0 -> {result}")
+    assert result >= 1023 - ds_tolerance(7)
+    assert result <= 1023
+
+
+@cocotb.test()
+async def test_ds_cfg_lengths(dut):
+    """Every CFG value: conversion takes exactly N = 2^(3+CFG) cycles, result within tolerance."""
+    h = await setup(dut)
+    vin = 0.6
+    await enter_ds_mode(h, vin)
+    for cfg in range(8):
+        result, busy_cycles = await ds_convert(h, cfg)
+        dut._log.info(f"cfg={cfg}  N={ds_n(cfg):4d}  busy={busy_cycles:4d}  result={result}  ideal={vin * 1024:.1f}")
+        assert busy_cycles == ds_n(cfg)
+        assert abs(result - vin * 1024) <= ds_tolerance(cfg)
+
+
+@cocotb.test()
+async def test_ds_continuous_result_held(dut):
+    """CONT = 1: results repeat, follow the input, and stay on the pins between conversions."""
+    h = await setup(dut)
+    cfg = 5  # N = 256
+    h.cfg = cfg
+    await enter_ds_mode(h, 0.3)
+    await FallingEdge(dut.clk)
+    h.cont = 1
+
+    results = []
+    last = None
+    for _ in range(6 * (ds_n(cfg) + 5)):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        if h.valid() == 1:
+            last = h.result()
+            results.append(last)
+            if len(results) == 2:
+                await FallingEdge(dut.clk)
+                h.ds_vin = 0.8  # change the input after the second result
+        elif last is not None:
+            # between DATA_VALID pulses the last result must stay on the pins
+            assert h.result() == last, "result changed while converting"
+    h.cont = 0
+    dut._log.info(f"continuous results: {results}")
+    assert len(results) >= 5
+    assert abs(results[1] - 0.3 * 1024) <= ds_tolerance(cfg)
+    assert abs(results[-1] - 0.8 * 1024) <= ds_tolerance(cfg)
+
+
+@cocotb.test()
+async def test_ds_fb_only_in_ds_mode(dut):
+    """DS_FB stays 0 in SAR mode and toggles in delta-sigma mode."""
+    h = await setup(dut)
     for _ in range(200):
         await RisingEdge(dut.clk)
         await ReadOnly()
-        assert h.busy() == 0
-        assert h.valid() == 0
-        assert h.result() == 0
         assert h.ds_fb() == 0
+    await enter_ds_mode(h, 0.5, settle_cycles=10)
+    values = set()
+    for _ in range(200):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        values.add(h.ds_fb())
+    assert values == {0, 1}, f"DS_FB values seen: {values}"
+
+
+@cocotb.test()
+async def test_ds_mode_switch_aborts(dut):
+    """Switching back to SAR during a delta-sigma conversion aborts it; SAR works afterwards."""
+    h = await setup(dut)
+    await enter_ds_mode(h, 0.4)
+    h.cfg = 7
+    await FallingEdge(dut.clk)
+    h.start = 1
+    await ClockCycles(dut.clk, 3)
+    h.start = 0
+    await ClockCycles(dut.clk, 100)
+    await ReadOnly()
+    assert h.busy() == 1
+
+    await FallingEdge(dut.clk)
+    h.mode = 0
+    for _ in range(SYNC_LAT + 3):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        assert h.valid() == 0
+    assert h.busy() == 0
+    assert h.ds_fb() == 0
+
+    result, _ = await sar_convert(h, 321.5, 1)
+    assert result == 321
