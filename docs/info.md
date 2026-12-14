@@ -9,12 +9,95 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-Explain how your project works
+This project contains the **digital part** of two 10-bit analog-to-digital converters (ADCs).
+The analog parts (DAC, comparators, RC integrator) are **outside the chip**, built from a few
+discrete components on a breadboard.
+
+`MODE` (`ui[7]`) selects the active converter: `0` = SAR ADC, `1` = delta-sigma ADC.
+The converter that is not selected is held in reset, so changing `MODE` during a conversion aborts it.
+All inputs pass through a 2-flip-flop synchronizer (2 clock cycles of latency).
+
+### SAR ADC (MODE = 0)
+
+The chip drives an external 10-bit R-2R DAC with its 10 result pins
+(`uo[7:0]` = bits 9..2, `uio[1:0]` = bits 1..0). An external comparator compares the
+input voltage with the DAC output and returns `SAR_COMP` (`ui[0]`) = 1 when Vin > V_DAC.
+
+The controller finds the result bit by bit, MSB first:
+
+1. set the trial bit to 1
+2. wait 2^CFG clock cycles for the DAC and the comparator to settle (`CFG` = `ui[6:4]`, 1..128 cycles)
+3. keep the bit if `SAR_COMP` = 1, clear it otherwise
+4. continue with the next lower bit
+
+After bit 0 the 10 pins hold the result. `BUSY` (`uio[2]`) is high for exactly
+10 × (2^CFG + 2) clock cycles; `DATA_VALID` (`uio[3]`) pulses high for one cycle when the result is ready.
+In single-shot mode the result stays on the pins until the next `START`.
+
+| CFG | settle cycles per bit | conversion time (cycles) | at 1 MHz |
+|-----|----------------------:|-------------------------:|---------:|
+| 0   | 1   | 30   | 30 µs   |
+| 1   | 2   | 40   | 40 µs   |
+| 2   | 4   | 60   | 60 µs   |
+| 3   | 8   | 100  | 100 µs  |
+| 4   | 16  | 180  | 180 µs  |
+| 5   | 32  | 340  | 340 µs  |
+| 6   | 64  | 660  | 660 µs  |
+| 7   | 128 | 1300 | 1.3 ms  |
+
+### Delta-sigma ADC (MODE = 1)
+
+*Under development.* In the current version this mode outputs 0 on all result and status pins.
+The planned design is a first-order delta-sigma modulator: the chip samples an external comparator
+(`DS_COMP`, `ui[1]`) and drives a 1-bit feedback signal (`DS_FB`, `uio[4]`) into an external RC
+integrator; a decimator counts the ones over N = 2^(3+CFG) samples.
 
 ## How to test
 
-Explain how to use your project
+### Pins
+
+| Pin | Function |
+|-----|----------|
+| `ui[0]` | SAR_COMP: comparator output of the SAR front-end |
+| `ui[1]` | DS_COMP: comparator output of the delta-sigma front-end |
+| `ui[2]` | START: a rising edge starts one conversion (ignored while BUSY) |
+| `ui[3]` | CONT: 1 = start a new conversion whenever idle |
+| `ui[6:4]` | CFG: SAR settling time per bit = 2^CFG cycles |
+| `ui[7]` | MODE: 0 = SAR, 1 = delta-sigma |
+| `uo[7:0]` | result bits 9..2 (SAR: also drives the DAC) |
+| `uio[1:0]` | result bits 1..0 (SAR: also drives the DAC) |
+| `uio[2]` | BUSY |
+| `uio[3]` | DATA_VALID (1-cycle pulse) |
+| `uio[4]` | DS_FB (delta-sigma feedback, 0 in SAR mode) |
+
+The default clock is 1 MHz (`clock_hz`); it can be changed from the demo board.
+
+### Without analog parts (logic test with the demo board MCU)
+
+The RP2 microcontroller on the demo board can emulate the DAC and the comparator:
+step the project clock one cycle at a time, read the 10-bit code from `uo_out` and `uio_out[1:0]`,
+compare it with a chosen "virtual" input value and write the comparator answer to `ui_in[0]`.
+After a conversion the result must equal the virtual input (rounded down).
+
+### With the SAR front-end (real voltages)
+
+1. Build the R-2R DAC and the comparator (see External hardware) and connect them to the
+   OUTPUT and BIDIR Pmod headers and to `ui[0]`. Make sure the demo board does not drive `ui[0]`
+   (DIP switch off).
+2. Set `MODE` = 0, `CONT` = 0 and `CFG` large enough for your comparator
+   (e.g. `CFG` = 3 → 8 µs per bit at 1 MHz).
+3. Give a rising edge on `START`, wait until `BUSY` = 0, then read the 10-bit result.
+4. Expected value: result ≈ Vin / Vref × 1024, where Vref is the high level of the output pins
+   (nominally 3.3 V).
+
+Note on `CONT` mode: because the DAC pins are also the result pins, in `CONT` mode the result is
+only visible for about one clock cycle before the next conversion starts. Use single-shot mode
+(`START`, wait for `BUSY` = 0) to read results.
 
 ## External hardware
 
-List external hardware used in your project (e.g. PMOD, LED display, etc), if any
+- SAR: 10-bit R-2R resistor ladder (e.g. 10 kΩ / 20 kΩ, 0.1 % recommended for better than ~7-bit
+  accuracy), one comparator that works at 3.3 V (e.g. LM393 with a pull-up resistor), a
+  potentiometer as input voltage source.
+- Delta-sigma (planned): one comparator, resistors and a capacitor for the RC integrator.
+- The accuracy of the conversion is set by the external components, not by the chip.
