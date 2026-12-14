@@ -1,40 +1,306 @@
-# SPDX-FileCopyrightText: © 2024 Tiny Tapeout
+# SPDX-FileCopyrightText: © 2026 Robby Kurniawan Harahap
 # SPDX-License-Identifier: Apache-2.0
+#
+# Testbench for tt_um_robbyku13_dual_adc (stage 1: SAR ADC).
+#
+# The analog parts that live OUTSIDE the chip are modelled in Python:
+#   SAR: ideal 10-bit DAC + comparator  ->  comp = 1 when vin > dac_code
+#        (vin is expressed in LSB units: 0.0 .. 1024.0)
+#
+# Only the top-level pins are used, so the same tests run on the RTL and on
+# the gate-level netlist (GL test), and can be adapted to the TT demo board.
+
+import random
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly, RisingEdge
+
+N_BITS = 10
+SYNC_LAT = 2
+CLK_PERIOD_US = 1  # 1 MHz, same as clock_hz in info.yaml
+
+# uio_out bit positions
+UIO_BUSY = 2
+UIO_VALID = 3
+UIO_DS_FB = 4
 
 
-@cocotb.test()
-async def test_project(dut):
-    dut._log.info("Start")
+class Harness:
+    """Drives ui_in from Python variables and models the external analog front-end."""
 
-    # Set the clock period to 10 us (100 KHz)
-    clock = Clock(dut.clk, 10, unit="us")
+    def __init__(self, dut):
+        self.dut = dut
+        self.vin = 0.0  # SAR input voltage in LSB units
+        self.start = 0
+        self.cont = 0
+        self.cfg = 0
+        self.mode = 0  # 0 = SAR, 1 = delta-sigma
+
+    # ---- helpers to read outputs -------------------------------------
+    def _uio(self):
+        v = self.dut.uio_out.value
+        return int(v) if v.is_resolvable else None
+
+    def result(self):
+        """10-bit value shown on the pins: uo_out = bits[9:2], uio[1:0] = bits[1:0]."""
+        uo = self.dut.uo_out.value
+        uio = self.dut.uio_out.value
+        if not (uo.is_resolvable and uio.is_resolvable):
+            return None
+        return (int(uo) << 2) | (int(uio) & 0b11)
+
+    def busy(self):
+        u = self._uio()
+        return None if u is None else (u >> UIO_BUSY) & 1
+
+    def valid(self):
+        u = self._uio()
+        return None if u is None else (u >> UIO_VALID) & 1
+
+    def ds_fb(self):
+        u = self._uio()
+        return None if u is None else (u >> UIO_DS_FB) & 1
+
+    # ---- analog model + input driver ---------------------------------
+    def _sar_comp(self):
+        code = self.result()
+        if code is None:
+            return 0
+        return 1 if self.vin > code else 0
+
+    def drive_inputs(self):
+        sar_comp = self._sar_comp() if self.mode == 0 else 0
+        ds_comp = 0  # stage 2
+        self.dut.ui_in.value = (
+            (sar_comp << 0)
+            | (ds_comp << 1)
+            | (self.start << 2)
+            | (self.cont << 3)
+            | ((self.cfg & 0b111) << 4)
+            | (self.mode << 7)
+        )
+
+    async def run(self):
+        """Background task: update the inputs on every falling clock edge."""
+        while True:
+            await FallingEdge(self.dut.clk)
+            self.drive_inputs()
+
+
+async def setup(dut):
+    clock = Clock(dut.clk, CLK_PERIOD_US, unit="us")
     cocotb.start_soon(clock.start())
 
-    # Reset
-    dut._log.info("Reset")
+    h = Harness(dut)
     dut.ena.value = 1
-    dut.ui_in.value = 0
     dut.uio_in.value = 0
+    h.drive_inputs()
+    cocotb.start_soon(h.run())
+
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
+    await ClockCycles(dut.clk, 5)  # let the input synchronizers settle
+    return h
 
-    dut._log.info("Test project behavior")
 
-    # Set the input values you want to test
-    dut.ui_in.value = 20
-    dut.uio_in.value = 30
+def expected_code(vin):
+    """Ideal SAR result for comp = (vin > code): floor(vin), clamped to 0..1023."""
+    return max(0, min((1 << N_BITS) - 1, int(vin // 1)))
 
-    # Wait for one clock cycle to see the output values
-    await ClockCycles(dut.clk, 1)
 
-    # The following assersion is just an example of how to check the output values.
-    # Change it to match the actual expected output of your module:
-    assert dut.uo_out.value == 50
+def expected_busy_cycles(cfg):
+    return N_BITS * ((1 << cfg) + SYNC_LAT)
 
-    # Keep testing the module by changing the input values, waiting for
-    # one or more clock cycles, and asserting the expected output values.
+
+async def sar_convert(h, vin, cfg, timeout=5000):
+    """Pulse START, wait for DATA_VALID. Returns (result, busy_cycles)."""
+    h.vin = vin
+    h.cfg = cfg
+    await FallingEdge(h.dut.clk)
+    h.start = 1
+    await ClockCycles(h.dut.clk, 3)
+    h.start = 0
+
+    busy_cycles = 0
+    for _ in range(timeout):
+        await RisingEdge(h.dut.clk)
+        await ReadOnly()
+        if h.busy() == 1:
+            busy_cycles += 1
+        if h.valid() == 1:
+            return h.result(), busy_cycles
+    raise AssertionError(f"timeout: no DATA_VALID for vin={vin} cfg={cfg}")
+
+
+# ----------------------------------------------------------------------
+# Tests
+# ----------------------------------------------------------------------
+
+
+@cocotb.test()
+async def test_reset_state(dut):
+    """After reset: idle, outputs 0, uio[4:0] are outputs."""
+    h = await setup(dut)
+    await ReadOnly()
+    assert int(dut.uio_oe.value) == 0b0001_1111, f"uio_oe = {dut.uio_oe.value}"
+    assert h.busy() == 0
+    assert h.valid() == 0
+    assert h.result() == 0
+    assert h.ds_fb() == 0
+
+
+@cocotb.test()
+async def test_sar_known_values(dut):
+    """SAR converts known input levels correctly, including both ends of the range."""
+    h = await setup(dut)
+    cfg = 1
+    for vin in [0.5, 1.5, 2.5, 255.5, 256.5, 511.5, 512.5, 767.25, 1021.5, 1022.5, 1023.7, -3.0, 1100.0]:
+        result, busy_cycles = await sar_convert(h, vin, cfg)
+        exp = expected_code(vin)
+        dut._log.info(f"vin={vin:8.2f}  result={result:4d}  expected={exp:4d}  busy={busy_cycles}")
+        assert result == exp, f"vin={vin}: got {result}, expected {exp}"
+        assert busy_cycles == expected_busy_cycles(cfg), (
+            f"busy {busy_cycles} cycles, expected {expected_busy_cycles(cfg)}"
+        )
+
+
+@cocotb.test()
+async def test_sar_cfg_timing(dut):
+    """Every CFG value gives the right result and the documented conversion time."""
+    h = await setup(dut)
+    for cfg in range(8):
+        vin = 345.6
+        result, busy_cycles = await sar_convert(h, vin, cfg)
+        dut._log.info(f"cfg={cfg}  settle={1 << cfg:3d}  busy={busy_cycles:5d}  result={result}")
+        assert result == expected_code(vin)
+        assert busy_cycles == expected_busy_cycles(cfg)
+
+
+@cocotb.test()
+async def test_sar_random(dut):
+    """Random input levels and CFG values (fixed seed, so the test is repeatable)."""
+    h = await setup(dut)
+    rng = random.Random(2027)
+    for i in range(60):
+        vin = rng.uniform(-2.0, 1026.0)
+        if abs(vin - round(vin)) < 1e-3:
+            vin += 0.25  # avoid exact integers (comparator edge case)
+        cfg = rng.randint(0, 3)
+        result, _ = await sar_convert(h, vin, cfg)
+        assert result == expected_code(vin), f"#{i}: vin={vin:.3f} cfg={cfg} got {result}"
+
+
+@cocotb.test()
+async def test_sar_result_held(dut):
+    """In single-shot mode the result stays on the pins until the next START."""
+    h = await setup(dut)
+    result, _ = await sar_convert(h, 600.5, 1)
+    assert result == 600
+    h.vin = 10.5  # changing the input must not change the stored result
+    for _ in range(100):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        assert h.result() == 600
+        assert h.busy() == 0
+
+
+@cocotb.test()
+async def test_sar_start_ignored_while_busy(dut):
+    """A second START during a conversion does not restart it."""
+    h = await setup(dut)
+    cfg = 2
+    h.vin = 123.5
+    h.cfg = cfg
+    await FallingEdge(dut.clk)
+    h.start = 1
+    await ClockCycles(dut.clk, 3)
+    h.start = 0
+    await ClockCycles(dut.clk, 20)
+    h.start = 1  # extra START in the middle of the conversion
+    await ClockCycles(dut.clk, 3)
+    h.start = 0
+
+    valid_count = 0
+    for _ in range(expected_busy_cycles(cfg) + 50):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        if h.valid() == 1:
+            valid_count += 1
+            assert h.result() == 123
+    assert valid_count == 1, f"expected exactly 1 result, got {valid_count}"
+
+
+@cocotb.test()
+async def test_sar_continuous(dut):
+    """CONT = 1: conversions repeat automatically and follow the input."""
+    h = await setup(dut)
+    h.cfg = 0
+    levels = [100.5, 900.5, 3.5, 512.5]
+    h.vin = levels[0]
+    await FallingEdge(dut.clk)
+    h.cont = 1
+
+    results = []
+    for _ in range(len(levels) * (expected_busy_cycles(0) + 5) + 50):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        if h.valid() == 1:
+            results.append(h.result())
+            if len(results) == len(levels):
+                break
+            await FallingEdge(dut.clk)
+            h.vin = levels[len(results)]  # new level before the next conversion samples
+    h.cont = 0
+    dut._log.info(f"continuous results: {results}")
+    assert results == [expected_code(v) for v in levels]
+
+
+@cocotb.test()
+async def test_mode_switch_aborts(dut):
+    """Switching MODE during a SAR conversion aborts it; switching back works again."""
+    h = await setup(dut)
+    h.vin = 700.5
+    h.cfg = 3
+    await FallingEdge(dut.clk)
+    h.start = 1
+    await ClockCycles(dut.clk, 3)
+    h.start = 0
+    await ClockCycles(dut.clk, 30)  # conversion is in progress
+    await ReadOnly()
+    assert h.busy() == 1
+
+    await FallingEdge(dut.clk)
+    h.mode = 1
+    for _ in range(SYNC_LAT + 3):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        assert h.valid() == 0
+    assert h.busy() == 0, "SAR must stop when MODE changes"
+
+    await FallingEdge(dut.clk)
+    h.mode = 0
+    await ClockCycles(dut.clk, SYNC_LAT + 3)
+    result, _ = await sar_convert(h, 700.5, 1)
+    assert result == 700
+
+
+@cocotb.test()
+async def test_ds_stub(dut):
+    """Stage 1: delta-sigma mode is not implemented yet -> outputs stay 0.
+    This test will be replaced in stage 2."""
+    h = await setup(dut)
+    await FallingEdge(dut.clk)
+    h.mode = 1
+    await ClockCycles(dut.clk, SYNC_LAT + 2)
+    h.start = 1
+    await ClockCycles(dut.clk, 3)
+    h.start = 0
+    for _ in range(200):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        assert h.busy() == 0
+        assert h.valid() == 0
+        assert h.result() == 0
+        assert h.ds_fb() == 0
