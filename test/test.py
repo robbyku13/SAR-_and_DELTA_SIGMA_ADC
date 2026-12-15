@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Robby Kurniawan Harahap
 # SPDX-License-Identifier: Apache-2.0
 #
-# Testbench for tt_um_robbyku13_dual_adc (SAR ADC + delta-sigma ADC + test generator).
+# Testbench for tt_um_robbyku13_dual_adc (SAR ADC + delta-sigma ADC + test generator
+# + G.711 mu-law encoder).
 #
 # The analog parts that live OUTSIDE the chip are modelled in Python:
 #   SAR: ideal 10-bit DAC + comparator  ->  comp = 1 when vin > dac_code
@@ -12,6 +13,7 @@
 #        is given in clock cycles.
 #   Test generator: RC low-pass filter on GEN_OUT (uio[5]); its output can be
 #        connected to the SAR input (sar_from_gen = True).
+#   mu-law: Python reference of the ITU-T G.711 mu-law encoder (mulaw_ref).
 #
 # Only the top-level pins are used, so the same tests run on the RTL and on
 # the gate-level netlist (GL test), and can be adapted to the TT demo board.
@@ -50,7 +52,7 @@ class Harness:
         self.ds_node = 0.5  # integrator node voltage / VDD
         # test generator + its RC filter
         self.gen_en = 0
-        self.gen_pattern = 0
+        self.compress = 0  # uio[6]: 1 = show the G.711 mu-law code
         self.gen_tau = 4700.0  # R*C in clock cycles (4.7 ms at 1 MHz, e.g. 4.7 kOhm + 1 uF)
         self.gen_node = 0.0  # filtered generator voltage / VDD
         self.sar_from_gen = False  # True: SAR input = filtered generator output
@@ -116,7 +118,7 @@ class Harness:
             | ((self.cfg & 0b111) << 4)
             | (self.mode << 7)
         )
-        self.dut.uio_in.value = (self.gen_pattern << 6) | (self.gen_en << 7)
+        self.dut.uio_in.value = (self.compress << 6) | (self.gen_en << 7)
 
     async def run(self):
         """Background task: update the inputs on every falling clock edge."""
@@ -506,44 +508,49 @@ async def count_gen_ones(h, cycles):
     return ones
 
 
-async def gen_enable(h, pattern):
-    """Set the pattern and give a rising edge on GEN_EN (restarts the staircase).
+async def gen_enable(h):
+    """Give a rising edge on GEN_EN (restarts the staircase at step 0).
     Returns after the synchronizer latency, i.e. when the generator is running."""
     await FallingEdge(h.dut.clk)
     h.gen_en = 0
-    h.gen_pattern = pattern
     await ClockCycles(h.dut.clk, SYNC_LAT + 2)
     await FallingEdge(h.dut.clk)
     h.gen_en = 1
     await ClockCycles(h.dut.clk, SYNC_LAT + 1)
 
 
+def gen_counter(dut):
+    """Internal staircase counter (RTL only); None on the gate-level netlist."""
+    try:
+        return dut.user_project.u_gen.cnt
+    except AttributeError:
+        return None
+
+
 @cocotb.test()
 async def test_gen_disabled(dut):
     """GEN_EN = 0: GEN_OUT stays 0."""
     h = await setup(dut)
-    h.gen_pattern = 0
     assert await count_gen_ones(h, 3000) == 0
 
 
 @cocotb.test()
-async def test_gen_constant_exact_density(dut):
-    """Pattern 0: exactly 512 ones in any 1024 consecutive cycles."""
+async def test_gen_exact_density_any_window(dut):
+    """Inside a step the density is exact for ANY 1024-cycle window (step 1 = 64 ones)."""
     h = await setup(dut)
-    await gen_enable(h, 0)
-    for _ in range(3):
+    await gen_enable(h)
+    await ClockCycles(dut.clk, GEN_DWELL + 3000)  # inside step 1
+    for offset in [0, 337, 511]:
+        await ClockCycles(dut.clk, offset)
         ones = await count_gen_ones(h, 1024)
-        assert ones == 512, f"got {ones} ones in 1024 cycles"
-    # windows that do not start at a multiple of 1024
-    await ClockCycles(dut.clk, 337)
-    assert await count_gen_ones(h, 1024) == 512
+        assert ones == 64, f"offset {offset}: got {ones} ones in 1024 cycles"
 
 
 @cocotb.test()
 async def test_gen_staircase_steps(dut):
-    """Pattern 1: steps 0, 64, 128, 192 each last 2^16 cycles; density is exact inside a step."""
+    """Steps 0, 64, 128, 192 each last 2^16 cycles; density is exact inside a step."""
     h = await setup(dut)
-    await gen_enable(h, 1)
+    await gen_enable(h)
     elapsed = 0
     for step in range(4):
         # measure in the middle of the step
@@ -559,25 +566,29 @@ async def test_gen_staircase_steps(dut):
 async def test_gen_restart_on_enable(dut):
     """GEN_EN 1 -> 0 -> 1 restarts the staircase at step 0."""
     h = await setup(dut)
-    await gen_enable(h, 1)
+    await gen_enable(h)
     await ClockCycles(dut.clk, 2 * GEN_DWELL + 5000)  # now in step 2
     assert await count_gen_ones(h, 1024) == 128
-    await gen_enable(h, 1)  # disable + enable again
+    await gen_enable(h)  # disable + enable again
     await ClockCycles(dut.clk, 5000)
     assert await count_gen_ones(h, 1024) == 0, "staircase did not restart at step 0"
 
 
 @cocotb.test()
-async def test_gen_staircase_wraps(dut):
-    """After step 15 (960) the staircase returns to step 0. RTL only: the internal
-    counter is preset to save simulation time; skipped on the gate-level netlist."""
-    try:
-        cnt = dut.user_project.u_gen.cnt
-    except AttributeError:
+async def test_gen_midscale_and_wrap(dut):
+    """Step 8 gives 512 (VDD/2) and after step 15 (960) the staircase returns to 0.
+    RTL only: the internal counter is preset to save simulation time; skipped on
+    the gate-level netlist."""
+    cnt = gen_counter(dut)
+    if cnt is None:
         cocotb.log.info("gate-level netlist: internal counter not visible, test skipped")
         return
     h = await setup(dut)
-    await gen_enable(h, 1)
+    await gen_enable(h)
+    await FallingEdge(dut.clk)
+    cnt.value = 8 * GEN_DWELL  # jump to the start of step 8
+    await ClockCycles(dut.clk, 5000)
+    assert await count_gen_ones(h, 1024) == 512
     await FallingEdge(dut.clk)
     cnt.value = 15 * GEN_DWELL  # jump to the start of step 15
     await ClockCycles(dut.clk, 5000)
@@ -588,18 +599,155 @@ async def test_gen_staircase_wraps(dut):
 
 @cocotb.test()
 async def test_gen_measured_by_sar(dut):
-    """Closed loop: GEN_OUT -> RC filter -> SAR input. The SAR must read ~512 (pattern 0)
-    and ~128 (pattern 1, step 2)."""
+    """Closed loop: GEN_OUT -> RC filter -> SAR input. The SAR must read ~128 (step 2)
+    and ~192 (step 3)."""
     h = await setup(dut)
     h.sar_from_gen = True
-    await gen_enable(h, 0)
-    await ClockCycles(dut.clk, int(10 * h.gen_tau))  # let the RC filter settle
-    result, _ = await sar_convert(h, 0.0, 2)
-    dut._log.info(f"pattern 0: SAR reads {result} (generator 512, filter node {h.gen_node * 1024:.2f})")
-    assert abs(result - 512) <= 2
-
-    await gen_enable(h, 1)
+    await gen_enable(h)
     await ClockCycles(dut.clk, 2 * GEN_DWELL + 50000)  # step 2, filter settled
     result, _ = await sar_convert(h, 0.0, 2)
-    dut._log.info(f"pattern 1 step 2: SAR reads {result} (generator 128, filter node {h.gen_node * 1024:.2f})")
+    dut._log.info(f"step 2: SAR reads {result} (generator 128, filter node {h.gen_node * 1024:.2f})")
     assert abs(result - 128) <= 2
+    await ClockCycles(dut.clk, GEN_DWELL)  # step 3
+    result, _ = await sar_convert(h, 0.0, 2)
+    dut._log.info(f"step 3: SAR reads {result} (generator 192, filter node {h.gen_node * 1024:.2f})")
+    assert abs(result - 192) <= 2
+
+
+# ----------------------------------------------------------------------
+# G.711 mu-law encoder tests
+# ----------------------------------------------------------------------
+
+MULAW_SEG_END = [0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF, 0x1FFF]
+
+
+def mulaw_ref(x14):
+    """ITU-T G.711 mu-law encoder for a 14-bit signed linear sample (-8192 .. 8191).
+    Same rule as the widely used reference implementation: magnitude clipped to 8159,
+    bias 33, segment = first segment end >= value, 4-bit step, bits inverted."""
+    if x14 < 0:
+        mag, mask = -x14, 0x7F
+    else:
+        mag, mask = x14, 0xFF
+    mag = min(mag, 8159) + 33
+    for seg, end in enumerate(MULAW_SEG_END):
+        if mag <= end:
+            return ((seg << 4) | ((mag >> (seg + 1)) & 0x0F)) ^ mask
+    return 0x7F ^ mask
+
+
+def mulaw_of_adc(code10):
+    """Chip mapping: 10-bit ADC result -> signed around mid-scale -> upper bits of 14-bit."""
+    return mulaw_ref((code10 - 512) * 16)
+
+
+def test_mulaw_reference_sanity():
+    """Known G.711 anchor points of the reference (plain Python, no simulator)."""
+    assert mulaw_ref(0) == 0xFF  # zero -> 0xFF
+    assert mulaw_ref(8159) == 0x80  # largest positive -> 0x80
+    assert mulaw_ref(-8159) == 0x00  # largest negative -> 0x00
+    assert mulaw_ref(1) == 0xFE  # first segment-0 interval holds only 0
+    assert mulaw_ref(-1) == 0x7E
+    # codes are monotonic in the magnitude for positive inputs
+    codes = [mulaw_ref(x) for x in range(0, 8160)]
+    assert all(a >= b for a, b in zip(codes, codes[1:]))
+
+
+async def set_compress(h, value):
+    await FallingEdge(h.dut.clk)
+    h.compress = value
+    await ClockCycles(h.dut.clk, SYNC_LAT + 2)
+
+
+@cocotb.test()
+async def test_mulaw_reference_anchors(dut):
+    """Check the Python reference itself at G.711 anchor points."""
+    test_mulaw_reference_sanity()
+    h = await setup(dut)
+    assert h is not None
+
+
+@cocotb.test()
+async def test_mulaw_all_sar_codes(dut):
+    """COMPRESS = 1: for EVERY possible 10-bit SAR result (0 .. 1023) the pins show the
+    G.711 mu-law code after the conversion, and uio[1:0] = 0."""
+    h = await setup(dut)
+    await set_compress(h, 1)
+    for code10 in range(1024):
+        result, _ = await sar_convert(h, code10 + 0.5, 0)
+        uio = h._uio()
+        exp = mulaw_of_adc(code10)
+        assert result is not None
+        got = result >> 2  # uo_out
+        assert got == exp, f"adc {code10}: mu-law 0x{got:02X}, expected 0x{exp:02X}"
+        assert uio & 0b11 == 0
+    dut._log.info("all 1024 SAR results match the G.711 mu-law reference")
+
+
+@cocotb.test()
+async def test_mulaw_sar_busy_shows_dac_code(dut):
+    """During a SAR conversion the pins still drive the DAC (linear trial code), even
+    with COMPRESS = 1; the mu-law code appears only when BUSY = 0."""
+    h = await setup(dut)
+    await set_compress(h, 1)
+    h.vin = 700.5
+    h.cfg = 3
+    await FallingEdge(dut.clk)
+    h.start = 1
+    await ClockCycles(dut.clk, 3)
+    h.start = 0
+    for _ in range(20):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        if h.busy() == 1:
+            break
+    assert h.busy() == 1
+    assert h.result() == 512, f"first trial code should be 512, got {h.result()}"
+    result, _ = await sar_convert(h, 700.5, 3)
+    assert result >> 2 == mulaw_of_adc(700)
+
+
+@cocotb.test()
+async def test_mulaw_off_gives_linear(dut):
+    """COMPRESS = 0 after COMPRESS = 1: the linear 10-bit result is back on the pins."""
+    h = await setup(dut)
+    await set_compress(h, 1)
+    result, _ = await sar_convert(h, 300.5, 1)
+    assert result >> 2 == mulaw_of_adc(300)
+    await set_compress(h, 0)
+    await ReadOnly()
+    assert h.result() == 300
+
+
+@cocotb.test()
+async def test_mulaw_delta_sigma(dut):
+    """Delta-sigma mode: the mu-law code of the held result is shown, also while the
+    next conversion runs (CONT = 1)."""
+    h = await setup(dut)
+    cfg = 5
+    h.cfg = cfg
+    await enter_ds_mode(h, 0.3)
+    linear, _ = await ds_convert(h, cfg)
+    await set_compress(h, 1)
+    await ReadOnly()
+    assert h.result() >> 2 == mulaw_of_adc(linear)
+    # continuous conversions: whenever DATA_VALID pulses, the code matches the new result
+    await FallingEdge(dut.clk)
+    h.cont = 1
+    seen = 0
+    for _ in range(4 * (ds_n(cfg) + 5)):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        code = h.result() >> 2
+        assert h.busy() == 1 or h.valid() == 1 or code == mulaw_of_adc(linear)
+        if h.valid() == 1:
+            seen += 1
+    h.cont = 0
+    assert seen >= 3
+    # read back the latest result linearly and check the code once more
+    await set_compress(h, 0)
+    await ReadOnly()
+    latest = h.result()
+    await set_compress(h, 1)
+    await ReadOnly()
+    assert h.result() >> 2 == mulaw_of_adc(latest)

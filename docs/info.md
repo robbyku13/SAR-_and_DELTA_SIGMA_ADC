@@ -92,15 +92,31 @@ Every clock a 10-bit value is added to an accumulator and the carry is output. I
 consecutive clock cycles the output is 1 in exactly `value` cycles, spread out evenly.
 An external RC low-pass filter turns it into a DC voltage V = VDD × value / 1024.
 
-| `GEN_PATTERN` (`uio[6]`) | Output value |
-|---|---|
-| 0 | constant 512 (VDD/2) |
-| 1 | staircase 0, 64, 128, ... 960, then back to 0; each step lasts 65536 clock cycles (65.5 ms at 1 MHz) |
+The value follows a staircase: 0, 64, 128, ... 960, then back to 0. Each step lasts 65536 clock
+cycles (65.5 ms at 1 MHz); step 8 gives 512 (VDD/2).
 
 `GEN_EN` (`uio[7]`) = 0 holds the output at 0 and resets the staircase. On a rising edge of
 `GEN_EN` the staircase starts at step 0, so the current step can be computed from the time since
 `GEN_EN` went high. Recommended filter: R = 4.7 kΩ, C = 1 µF (RC = 4.7 ms at 1 MHz); in simulation
-the filtered voltage settled within 0.1 LSB after 10 RC and the SAR read 511 for the value 512.
+the SAR read 128 and 191 through this filter for the steps 128 and 192.
+
+### G.711 mu-law output (COMPRESS = 1)
+
+With `COMPRESS` (`uio[6]`) = 1 the result is shown as an 8-bit ITU-T G.711 mu-law code on `uo[7:0]`
+(`uio[1:0]` = 0), as used for telephone audio. The 10-bit result is first made signed around mid-scale
+(result − 512) and placed in the upper bits of the 14-bit linear G.711 input ((result − 512) × 16).
+The standard mu-law rule then gives the code {sign, 3-bit segment, 4-bit step}, with the bits inverted
+as G.711 transmits them: mid-scale (512) → 0xFF, full scale (1023) → 0x80, zero (0) → 0x00.
+Small signals around mid-scale keep the full ADC resolution; large signals get coarser steps.
+
+- Delta-sigma mode: the code of the held result is shown at all times.
+- SAR mode: the result pins also drive the DAC, so during a conversion (`BUSY` = 1) they show the
+  linear trial code; the mu-law code appears when `BUSY` = 0.
+
+All 1024 possible results were checked in simulation against a Python implementation of the
+G.711 mu-law rule. Sources: ITU-T Recommendation G.711; the companding background is explained in
+Steve Arar, "Understanding the Digital Implementation of Companding Laws for PCM Systems",
+All About Circuits (2026). The Verilog was written for this project from the G.711 rule.
 
 ## How to test
 
@@ -120,8 +136,8 @@ the filtered voltage settled within 0.1 LSB after 10 RC and the SAR read 511 for
 | `uio[3]` | DATA_VALID (1-cycle pulse) |
 | `uio[4]` | DS_FB (delta-sigma feedback, 0 in SAR mode) |
 | `uio[5]` | GEN_OUT (test signal generator, PDM output) |
-| `uio[6]` | GEN_PATTERN (input): 0 = constant 512, 1 = staircase |
-| `uio[7]` | GEN_EN (input): 1 = generator on |
+| `uio[6]` | COMPRESS (input): 1 = result shown as G.711 mu-law code |
+| `uio[7]` | GEN_EN (input): 1 = generator on (staircase) |
 
 The default clock is 1 MHz (`clock_hz`); it can be changed from the demo board.
 
@@ -147,11 +163,10 @@ For the delta-sigma mode the MCU can emulate the RC integrator in the same way: 
 
 1. Filter `GEN_OUT` (`uio[5]`) with R = 4.7 kΩ and C = 1 µF and connect the filtered voltage to the
    input of the SAR (or delta-sigma) front-end instead of an external voltage source.
-2. Set `GEN_PATTERN` = 0 and `GEN_EN` = 1, wait at least 50 ms, then convert: the result should be
-   close to 512.
-3. Set `GEN_PATTERN` = 1 and give a new rising edge on `GEN_EN`. Convert once per step
-   (every 65.5 ms at 1 MHz, in the second half of each step): the results should follow
-   0, 64, 128, ... 960. Plotting result against step shows the linearity of the ADC.
+2. Give a rising edge on `GEN_EN`. Convert once per step (every 65.5 ms at 1 MHz, in the second
+   half of each step): the results should follow 0, 64, 128, ... 960. Step 8 is mid-scale (512).
+   Plotting result against step shows the linearity of the ADC.
+3. Optional: set `COMPRESS` = 1 to read each result as a G.711 mu-law code.
 
 ### With the SAR front-end (real voltages)
 
