@@ -21,6 +21,7 @@ project:
     - "sync2.v"
     - "sar_adc.v"
     - "ds_adc.v"
+    - "gen_pdm.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
@@ -51,9 +52,9 @@ pinout:
   uio[2]: "BUSY"
   uio[3]: "DATA_VALID"
   uio[4]: "DS_FB"
-  uio[5]: ""
-  uio[6]: ""
-  uio[7]: ""
+  uio[5]: "GEN_OUT (PDM test signal)"
+  uio[6]: "GEN_PATTERN (in)"
+  uio[7]: "GEN_EN (in)"
 
 # Do not change!
 yaml_version: 6

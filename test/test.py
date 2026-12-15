@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Robby Kurniawan Harahap
 # SPDX-License-Identifier: Apache-2.0
 #
-# Testbench for tt_um_robbyku13_dual_adc (SAR ADC + delta-sigma ADC).
+# Testbench for tt_um_robbyku13_dual_adc (SAR ADC + delta-sigma ADC + test generator).
 #
 # The analog parts that live OUTSIDE the chip are modelled in Python:
 #   SAR: ideal 10-bit DAC + comparator  ->  comp = 1 when vin > dac_code
@@ -10,6 +10,8 @@
 #        node, capacitor to GND) + comparator against Vref = VDD/2.
 #        Voltages are normalised to VDD (0.0 .. 1.0); the RC time constant
 #        is given in clock cycles.
+#   Test generator: RC low-pass filter on GEN_OUT (uio[5]); its output can be
+#        connected to the SAR input (sar_from_gen = True).
 #
 # Only the top-level pins are used, so the same tests run on the RTL and on
 # the gate-level netlist (GL test), and can be adapted to the TT demo board.
@@ -28,6 +30,8 @@ CLK_PERIOD_US = 1  # 1 MHz, same as clock_hz in info.yaml
 UIO_BUSY = 2
 UIO_VALID = 3
 UIO_DS_FB = 4
+UIO_GEN_OUT = 5
+GEN_DWELL = 1 << 16  # clock cycles per staircase step
 
 
 class Harness:
@@ -44,6 +48,12 @@ class Harness:
         self.ds_vin = 0.5  # input voltage / VDD
         self.ds_tau = 1000.0  # R*C in clock cycles (1 ms at 1 MHz, e.g. 10 kOhm + 100 nF)
         self.ds_node = 0.5  # integrator node voltage / VDD
+        # test generator + its RC filter
+        self.gen_en = 0
+        self.gen_pattern = 0
+        self.gen_tau = 4700.0  # R*C in clock cycles (4.7 ms at 1 MHz, e.g. 4.7 kOhm + 1 uF)
+        self.gen_node = 0.0  # filtered generator voltage / VDD
+        self.sar_from_gen = False  # True: SAR input = filtered generator output
 
     # ---- helpers to read outputs -------------------------------------
     def _uio(self):
@@ -70,12 +80,22 @@ class Harness:
         u = self._uio()
         return None if u is None else (u >> UIO_DS_FB) & 1
 
+    def gen_out(self):
+        u = self._uio()
+        return None if u is None else (u >> UIO_GEN_OUT) & 1
+
     # ---- analog model + input driver ---------------------------------
+    def _gen_step(self):
+        """Advance the RC filter on GEN_OUT by one clock cycle."""
+        g = self.gen_out() or 0
+        self.gen_node += (g - self.gen_node) / self.gen_tau
+
     def _sar_comp(self):
         code = self.result()
         if code is None:
             return 0
-        return 1 if self.vin > code else 0
+        vin = self.gen_node * 1024 if self.sar_from_gen else self.vin
+        return 1 if vin > code else 0
 
     def _ds_step(self):
         """Advance the RC integrator by one clock cycle; return the comparator output."""
@@ -85,6 +105,7 @@ class Harness:
         return 1 if self.ds_node > 0.5 else 0
 
     def drive_inputs(self):
+        self._gen_step()
         sar_comp = self._sar_comp() if self.mode == 0 else 0
         ds_comp = self._ds_step()  # the external integrator is always there
         self.dut.ui_in.value = (
@@ -95,6 +116,7 @@ class Harness:
             | ((self.cfg & 0b111) << 4)
             | (self.mode << 7)
         )
+        self.dut.uio_in.value = (self.gen_pattern << 6) | (self.gen_en << 7)
 
     async def run(self):
         """Background task: update the inputs on every falling clock edge."""
@@ -109,7 +131,6 @@ async def setup(dut):
 
     h = Harness(dut)
     dut.ena.value = 1
-    dut.uio_in.value = 0
     h.drive_inputs()
     cocotb.start_soon(h.run())
 
@@ -156,14 +177,15 @@ async def sar_convert(h, vin, cfg, timeout=5000):
 
 @cocotb.test()
 async def test_reset_state(dut):
-    """After reset: idle, outputs 0, uio[4:0] are outputs."""
+    """After reset: idle, outputs 0, uio[5:0] are outputs."""
     h = await setup(dut)
     await ReadOnly()
-    assert int(dut.uio_oe.value) == 0b0001_1111, f"uio_oe = {dut.uio_oe.value}"
+    assert int(dut.uio_oe.value) == 0b0011_1111, f"uio_oe = {dut.uio_oe.value}"
     assert h.busy() == 0
     assert h.valid() == 0
     assert h.result() == 0
     assert h.ds_fb() == 0
+    assert h.gen_out() == 0
 
 
 @cocotb.test()
@@ -467,3 +489,117 @@ async def test_ds_mode_switch_aborts(dut):
 
     result, _ = await sar_convert(h, 321.5, 1)
     assert result == 321
+
+
+# ----------------------------------------------------------------------
+# Test signal generator tests
+# ----------------------------------------------------------------------
+
+
+async def count_gen_ones(h, cycles):
+    """Count the cycles with GEN_OUT = 1 over the next `cycles` clock cycles."""
+    ones = 0
+    for _ in range(cycles):
+        await RisingEdge(h.dut.clk)
+        await ReadOnly()
+        ones += h.gen_out()
+    return ones
+
+
+async def gen_enable(h, pattern):
+    """Set the pattern and give a rising edge on GEN_EN (restarts the staircase).
+    Returns after the synchronizer latency, i.e. when the generator is running."""
+    await FallingEdge(h.dut.clk)
+    h.gen_en = 0
+    h.gen_pattern = pattern
+    await ClockCycles(h.dut.clk, SYNC_LAT + 2)
+    await FallingEdge(h.dut.clk)
+    h.gen_en = 1
+    await ClockCycles(h.dut.clk, SYNC_LAT + 1)
+
+
+@cocotb.test()
+async def test_gen_disabled(dut):
+    """GEN_EN = 0: GEN_OUT stays 0."""
+    h = await setup(dut)
+    h.gen_pattern = 0
+    assert await count_gen_ones(h, 3000) == 0
+
+
+@cocotb.test()
+async def test_gen_constant_exact_density(dut):
+    """Pattern 0: exactly 512 ones in any 1024 consecutive cycles."""
+    h = await setup(dut)
+    await gen_enable(h, 0)
+    for _ in range(3):
+        ones = await count_gen_ones(h, 1024)
+        assert ones == 512, f"got {ones} ones in 1024 cycles"
+    # windows that do not start at a multiple of 1024
+    await ClockCycles(dut.clk, 337)
+    assert await count_gen_ones(h, 1024) == 512
+
+
+@cocotb.test()
+async def test_gen_staircase_steps(dut):
+    """Pattern 1: steps 0, 64, 128, 192 each last 2^16 cycles; density is exact inside a step."""
+    h = await setup(dut)
+    await gen_enable(h, 1)
+    elapsed = 0
+    for step in range(4):
+        # measure in the middle of the step
+        skip = step * GEN_DWELL + 20000 - elapsed
+        await ClockCycles(dut.clk, skip)
+        ones = await count_gen_ones(h, 1024)
+        elapsed += skip + 1024
+        dut._log.info(f"step {step}: {ones} ones in 1024 cycles (expected {step * 64})")
+        assert ones == step * 64
+
+
+@cocotb.test()
+async def test_gen_restart_on_enable(dut):
+    """GEN_EN 1 -> 0 -> 1 restarts the staircase at step 0."""
+    h = await setup(dut)
+    await gen_enable(h, 1)
+    await ClockCycles(dut.clk, 2 * GEN_DWELL + 5000)  # now in step 2
+    assert await count_gen_ones(h, 1024) == 128
+    await gen_enable(h, 1)  # disable + enable again
+    await ClockCycles(dut.clk, 5000)
+    assert await count_gen_ones(h, 1024) == 0, "staircase did not restart at step 0"
+
+
+@cocotb.test()
+async def test_gen_staircase_wraps(dut):
+    """After step 15 (960) the staircase returns to step 0. RTL only: the internal
+    counter is preset to save simulation time; skipped on the gate-level netlist."""
+    try:
+        cnt = dut.user_project.u_gen.cnt
+    except AttributeError:
+        cocotb.log.info("gate-level netlist: internal counter not visible, test skipped")
+        return
+    h = await setup(dut)
+    await gen_enable(h, 1)
+    await FallingEdge(dut.clk)
+    cnt.value = 15 * GEN_DWELL  # jump to the start of step 15
+    await ClockCycles(dut.clk, 5000)
+    assert await count_gen_ones(h, 1024) == 960
+    await ClockCycles(dut.clk, GEN_DWELL)  # into the next step
+    assert await count_gen_ones(h, 1024) == 0, "staircase did not wrap to 0"
+
+
+@cocotb.test()
+async def test_gen_measured_by_sar(dut):
+    """Closed loop: GEN_OUT -> RC filter -> SAR input. The SAR must read ~512 (pattern 0)
+    and ~128 (pattern 1, step 2)."""
+    h = await setup(dut)
+    h.sar_from_gen = True
+    await gen_enable(h, 0)
+    await ClockCycles(dut.clk, int(10 * h.gen_tau))  # let the RC filter settle
+    result, _ = await sar_convert(h, 0.0, 2)
+    dut._log.info(f"pattern 0: SAR reads {result} (generator 512, filter node {h.gen_node * 1024:.2f})")
+    assert abs(result - 512) <= 2
+
+    await gen_enable(h, 1)
+    await ClockCycles(dut.clk, 2 * GEN_DWELL + 50000)  # step 2, filter settled
+    result, _ = await sar_convert(h, 0.0, 2)
+    dut._log.info(f"pattern 1 step 2: SAR reads {result} (generator 128, filter node {h.gen_node * 1024:.2f})")
+    assert abs(result - 128) <= 2

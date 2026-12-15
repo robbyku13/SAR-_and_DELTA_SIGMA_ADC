@@ -82,6 +82,26 @@ at 1 MHz). In simulation with RC = 1000 cycles the error stayed within about 3 s
 (≤ 2.8 LSB for N = 1024); with RC = 50 cycles it grew to about 42 LSB. After selecting `MODE` = 1, wait a
 few RC time constants before the first conversion so the integrator can settle.
 
+### Test signal generator (GEN_EN = 1)
+
+The chip also contains a small test signal generator, so that the ADCs can measure a voltage
+that the chip creates itself. It runs independently of `MODE`.
+
+`GEN_OUT` (`uio[5]`) is a PDM (pulse-density modulation) bit stream: a first-order delta-sigma DAC.
+Every clock a 10-bit value is added to an accumulator and the carry is output. In any 1024
+consecutive clock cycles the output is 1 in exactly `value` cycles, spread out evenly.
+An external RC low-pass filter turns it into a DC voltage V = VDD × value / 1024.
+
+| `GEN_PATTERN` (`uio[6]`) | Output value |
+|---|---|
+| 0 | constant 512 (VDD/2) |
+| 1 | staircase 0, 64, 128, ... 960, then back to 0; each step lasts 65536 clock cycles (65.5 ms at 1 MHz) |
+
+`GEN_EN` (`uio[7]`) = 0 holds the output at 0 and resets the staircase. On a rising edge of
+`GEN_EN` the staircase starts at step 0, so the current step can be computed from the time since
+`GEN_EN` went high. Recommended filter: R = 4.7 kΩ, C = 1 µF (RC = 4.7 ms at 1 MHz); in simulation
+the filtered voltage settled within 0.1 LSB after 10 RC and the SAR read 511 for the value 512.
+
 ## How to test
 
 ### Pins
@@ -99,6 +119,9 @@ few RC time constants before the first conversion so the integrator can settle.
 | `uio[2]` | BUSY |
 | `uio[3]` | DATA_VALID (1-cycle pulse) |
 | `uio[4]` | DS_FB (delta-sigma feedback, 0 in SAR mode) |
+| `uio[5]` | GEN_OUT (test signal generator, PDM output) |
+| `uio[6]` | GEN_PATTERN (input): 0 = constant 512, 1 = staircase |
+| `uio[7]` | GEN_EN (input): 1 = generator on |
 
 The default clock is 1 MHz (`clock_hz`); it can be changed from the demo board.
 
@@ -119,6 +142,16 @@ For the delta-sigma mode the MCU can emulate the RC integrator in the same way: 
 3. Choose `CFG` (7 → N = 1024 for the best resolution), give a rising edge on `START`,
    wait until `BUSY` = 0 and read the result: result ≈ Vin / VDD × 1024.
 4. In `CONT` mode the result register is updated every N cycles and can be read at any time.
+
+### Self-test: the ADC measures the on-chip generator
+
+1. Filter `GEN_OUT` (`uio[5]`) with R = 4.7 kΩ and C = 1 µF and connect the filtered voltage to the
+   input of the SAR (or delta-sigma) front-end instead of an external voltage source.
+2. Set `GEN_PATTERN` = 0 and `GEN_EN` = 1, wait at least 50 ms, then convert: the result should be
+   close to 512.
+3. Set `GEN_PATTERN` = 1 and give a new rising edge on `GEN_EN`. Convert once per step
+   (every 65.5 ms at 1 MHz, in the second half of each step): the results should follow
+   0, 64, 128, ... 960. Plotting result against step shows the linearity of the ADC.
 
 ### With the SAR front-end (real voltages)
 
@@ -142,4 +175,5 @@ only visible for about one clock cycle before the next conversion starts. Use si
   potentiometer as input voltage source.
 - Delta-sigma: two equal resistors and one capacitor for the RC integrator (RC ≥ 1000 clock periods,
   e.g. 10 kΩ + 100 nF at 1 MHz), one comparator at 3.3 V, and a VDD/2 reference (resistor divider).
+- Test generator: one resistor and one capacitor (e.g. 4.7 kΩ + 1 µF) as RC low-pass filter.
 - The accuracy of the conversion is set by the external components, not by the chip.

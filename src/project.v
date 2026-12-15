@@ -17,13 +17,16 @@
  *   uio[2]      BUSY
  *   uio[3]      DATA_VALID (1-cycle pulse)
  *   uio[4]      DS_FB      delta-sigma feedback to the RC integrator (0 in SAR mode)
- *   uio[7:5]    unused (inputs)
+ *   uio[5]      GEN_OUT    test signal generator, PDM output (needs an external RC filter)
+ *   uio[6]      GEN_PATTERN (input) 0 = constant 512, 1 = staircase 0..960
+ *   uio[7]      GEN_EN      (input) 1 = generator on
  *
  * The block that is not selected by MODE is held in reset, so changing
  * MODE during a conversion aborts it.
  *
  * SAR ADC:         see sar_adc.v
  * Delta-sigma ADC: see ds_adc.v (first-order modulator + sinc1 decimator)
+ * Test generator:  see gen_pdm.v (runs independently of MODE)
  */
 
 `default_nettype none
@@ -117,16 +120,42 @@ module tt_um_robbyku13_dual_adc (
   );
 
   // ---------------------------------------------------------------
+  // Test signal generator (independent of MODE)
+  // ---------------------------------------------------------------
+  wire [1:0] gen_ctl_s;  // [0] = GEN_PATTERN, [1] = GEN_EN
+
+  sync2 #(
+      .WIDTH(2)
+  ) u_sync_gen (
+      .clk  (clk),
+      .rst_n(rst_n),
+      .d    (uio_in[7:6]),
+      .q    (gen_ctl_s)
+  );
+
+  wire gen_out;
+
+  gen_pdm #(
+      .DWELL_BITS(16)
+  ) u_gen (
+      .clk    (clk),
+      .rst    (~rst_n),
+      .en     (gen_ctl_s[1]),
+      .pattern(gen_ctl_s[0]),
+      .out    (gen_out)
+  );
+
+  // ---------------------------------------------------------------
   // Output multiplexer
   // ---------------------------------------------------------------
   wire [N-1:0] result = mode ? ds_result : sar_code;
 
   assign uo_out  = result[9:2];
-  assign uio_out = {3'b000, (mode & ds_fb), (mode ? ds_valid : sar_valid),
+  assign uio_out = {2'b00, gen_out, (mode & ds_fb), (mode ? ds_valid : sar_valid),
                     (mode ? ds_busy : sar_busy), result[1:0]};
-  assign uio_oe  = 8'b0001_1111;
+  assign uio_oe  = 8'b0011_1111;
 
   // List all unused inputs to prevent warnings
-  wire _unused = &{ena, uio_in, 1'b0};
+  wire _unused = &{ena, uio_in[5:0], 1'b0};
 
 endmodule
