@@ -36,6 +36,10 @@ module mulaw_enc (
   wire [13:0] clipped = (mag14 > CLIP) ? CLIP : mag14;
   wire [13:0] v = clipped + BIAS;                // 33 .. 8192
 
+  // The G.711 rule never uses bit 0 of v (the step is taken after a shift of at
+  // least one bit). Marked as unused on purpose to keep the linter quiet.
+  wire _unused_v0 = v[0];
+
   reg  [2:0]  seg;
   reg  [3:0]  step;
   reg         over;  // v > 0x1FFF (only for v = 8192)
